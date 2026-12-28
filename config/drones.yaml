@@ -1,0 +1,7 @@
+# One entry per drone: its number (MAV_ID) gives the ROS namespace /uav<ID> and the MAVLink system id.
+# ./swarm_up.sh sim 1   ->  Gazebo + ArduPilot SITL + MAVROS, FCU url "sim"
+# ./swarm_up.sh real 1  ->  MAVROS on the flight controller, FCU url "real" (run it ON the drone's Raspberry Pi)
+drones:
+  1:
+    sim:  { fcu_url: "tcp://127.0.0.1:5760" }
+    real: { fcu_url: "serial:///dev/ttyAMA0:115200" }   # Pi 5 GPIO UART. USB: serial:///dev/ttyACM0:115200 . Pi 4 GPIO: /dev/ttyS0

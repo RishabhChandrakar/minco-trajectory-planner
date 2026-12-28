@@ -1,10 +1,14 @@
 #include <rclcpp/rclcpp.hpp>
+#include <atomic>
+#include <filesystem>
 #include <mutex>
+#include <sstream>
 
 // ================ Message Imports =================
 // Standard ROS messages
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <sensor_msgs/msg/laser_scan.hpp>
@@ -53,13 +57,13 @@ public:
     init_swarm_params();
     init_mapper();
     init_sfc();
-    init_ros();
 
     control_group_ =
         create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     planning_group_ =
         create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
 
+    init_ros();
     init_timer();
   }
 
@@ -72,7 +76,8 @@ private:
   // ===================== FLIGHT STAGES ========================
   // ============================================================
 
-  enum class FlightStage { WAIT_INIT, TAKEOFF, HOVER, TRACKING };
+  // WAIT_INIT: waiting for MAVROS / odometry.  IDLE: ready, waits for a command (ARM, TAKEOFF ...).
+  enum class FlightStage { WAIT_INIT, IDLE, TAKEOFF, HOVER, TRACKING, LANDING };
 
   FlightStage stage_ = FlightStage::WAIT_INIT;
 
@@ -93,7 +98,8 @@ private:
   // ===================== CONSTANTS ============================
   // ============================================================
 
-  static constexpr float TAKEOFF_ALTITUDE = 1.5f;
+  double takeoff_altitude_{1.5};   // parameter takeoff_altitude [m]
+  double takeoff_tolerance_{0.2};  // parameter takeoff_tolerance [m]: TAKEOFF is done at altitude - tolerance
 
   // ============================================================
   // ===================== TRAJECTORY DATA ========================
@@ -127,12 +133,27 @@ private:
   double max_vel_{0.5};
   double pipeline_step_duration_{0.2};
 
+  // ---- run mode / interface (parameters) ----
+  bool auto_start_{false};          // true: arm, take off and fly to goal_* by itself (old behaviour); false: wait for commands
+  bool goal_set_{false};            // a goal is active (GOTO command or auto_start)
+  std::string scan_topic_;          // default <namespace>/scan
+  std::string command_topic_;       // default <namespace>/planner/command (std_msgs/String)
+  std::string status_topic_;        // default <namespace>/planner/status  (std_msgs/String)
+  std::string output_dir_;          // where debug files go (only used when save_debug_files is true)
+  bool save_debug_files_{false};    // map.csv, planned_traj.csv, executed_path.csv, grid_path_log.csv
+
+  // pending actions, executed by command_loop (control callback group)
+  bool arm_requested_{false};
+  bool takeoff_requested_{false};
+  bool land_requested_{false};
+  rclcpp::Time last_service_call_{0, 0, RCL_ROS_TIME};
+
   /* ================= GRID ================= */
 
   int grid_w_ = GRID_W / RES;
   int grid_h_ = GRID_H / RES;
   int replan_id_{0};
-  bool replanning_{false};
+  std::atomic<bool> replanning_{false};
   bool sine_mode_{false};
   /* ================= STATE ================= */
 
@@ -176,6 +197,9 @@ private:
       tracking_error_pub_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pos_pub_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr self_traj_path_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr command_sub_;
+  rclcpp::TimerBase::SharedPtr status_timer_;
 
   // MAVROS subscriptions
   rclcpp::Subscription<mavros_msgs::msg::State>::SharedPtr state_sub_;
@@ -217,6 +241,7 @@ private:
   rclcpp::CallbackGroup::SharedPtr control_group_;
   rclcpp::CallbackGroup::SharedPtr planning_group_;
   std::mutex traj_mutex_;
+  std::mutex scan_mutex_;
 
   /* ========================================================= */
   /* ================= INIT ================================ */
@@ -246,6 +271,25 @@ private:
     }
 
     // Load newly added dynamic params
+    takeoff_altitude_ = declare_parameter("takeoff_altitude", 1.5);
+    takeoff_tolerance_ = declare_parameter("takeoff_tolerance", 0.2);
+    auto_start_ = declare_parameter("auto_start", false);
+    scan_topic_ = declare_parameter<std::string>("scan_topic", "");
+    command_topic_ = declare_parameter<std::string>("command_topic", "");
+    status_topic_ = declare_parameter<std::string>("status_topic", "");
+    output_dir_ = declare_parameter<std::string>("output_dir", "");
+    save_debug_files_ = declare_parameter("save_debug_files", false);
+    if (scan_topic_.empty())
+      scan_topic_ = namespace_ + "/scan";
+    if (command_topic_.empty())
+      command_topic_ = namespace_ + "/planner/command";
+    if (status_topic_.empty())
+      status_topic_ = namespace_ + "/planner/status";
+    if (save_debug_files_ && output_dir_.empty())
+      output_dir_ = "/tmp/minco_planner";
+    if (save_debug_files_)
+      std::filesystem::create_directories(output_dir_);
+
     goal_x_ = declare_parameter("goal_x", 20.0);
     goal_y_ = declare_parameter("goal_y", -9.0);
     goal_z_ = declare_parameter("goal_z", 1.0);
@@ -404,6 +448,8 @@ private:
 
     corridor_ = std::make_shared<CorridorBuilder>(
         grid_w_, grid_h_, RES, RES * 100.0, drone_radius_cm_);
+    if (save_debug_files_)
+      corridor_->setPathLogFile(output_dir_ + "/grid_path_log.csv");
   }
 
   void init_ros() {
@@ -440,9 +486,22 @@ private:
 
     // Common scan subscription
     scan_sub_ = create_subscription<sensor_msgs::msg::LaserScan>(
-        "/scan", rclcpp::QoS(10).best_effort(),
+        scan_topic_, rclcpp::QoS(10).best_effort(),
         std::bind(&IntegratedMappingSFCGCOPTER::scan_cb, this,
                   std::placeholders::_1));
+
+    // Commands in, status out (reliable, small): see docker/scripts/swarm_commands.sh
+    {
+      rclcpp::SubscriptionOptions opts;
+      opts.callback_group = control_group_;
+      command_sub_ = create_subscription<std_msgs::msg::String>(
+          command_topic_, rclcpp::QoS(10),
+          std::bind(&IntegratedMappingSFCGCOPTER::command_cb, this,
+                    std::placeholders::_1),
+          opts);
+    }
+    status_pub_ =
+        create_publisher<std_msgs::msg::String>(status_topic_, rclcpp::QoS(10));
 
     init_peer_traj_subscribers();
 
@@ -454,9 +513,20 @@ private:
     takeoff_client_ = create_client<mavros_msgs::srv::CommandTOL>(
         namespace_ + "/cmd/takeoff");
 
-    arm_client_->wait_for_service();
-    mode_client_->wait_for_service();
-    takeoff_client_->wait_for_service();
+    // MAVROS may start after this node: wait, but stay interruptible (Ctrl-C)
+    for (auto *client :
+         {static_cast<rclcpp::ClientBase *>(arm_client_.get()),
+          static_cast<rclcpp::ClientBase *>(mode_client_.get()),
+          static_cast<rclcpp::ClientBase *>(takeoff_client_.get())}) {
+      while (rclcpp::ok() && !client->wait_for_service(std::chrono::seconds(5))) {
+        RCLCPP_WARN(get_logger(), "Waiting for MAVROS service %s ...",
+                    client->get_service_name());
+      }
+    }
+    RCLCPP_INFO(get_logger(),
+                "Interface: scan=%s  command=%s  status=%s  auto_start=%d",
+                scan_topic_.c_str(), command_topic_.c_str(),
+                status_topic_.c_str(), auto_start_);
   }
 
   void init_timer() {
@@ -468,6 +538,10 @@ private:
 
     command_loop_timer_ = create_wall_timer(
         0.1s, std::bind(&IntegratedMappingSFCGCOPTER::command_loop, this),
+        control_group_);
+
+    status_timer_ = create_wall_timer(
+        1s, std::bind(&IntegratedMappingSFCGCOPTER::publish_status, this),
         control_group_);
   }
 
@@ -504,9 +578,10 @@ private:
     yaw_ = vehicle_odom_.orientation.yaw;
 
     has_odom_ = true;
-    executed_path_.push_back(Eigen::Vector3d(vehicle_odom_.position.x,
-                                             vehicle_odom_.position.y,
-                                             vehicle_odom_.position.z));
+    if (save_debug_files_)
+      executed_path_.push_back(Eigen::Vector3d(vehicle_odom_.position.x,
+                                               vehicle_odom_.position.y,
+                                               vehicle_odom_.position.z));
   }
 
   void vel_cb(const geometry_msgs::msg::TwistStamped::SharedPtr msg) {
@@ -517,6 +592,7 @@ private:
 
   void scan_cb(const sensor_msgs::msg::LaserScan::SharedPtr msg) {
 
+    std::lock_guard<std::mutex> lock(scan_mutex_);
     last_scan_ = *msg;
     has_scan_ = true;
   }
@@ -535,9 +611,15 @@ private:
     // std::cout << "x = " << x_ << std::endl;
     // std::cout << "y = " << y_ << std::endl;
 
+    sensor_msgs::msg::LaserScan scan;
+    {
+      std::lock_guard<std::mutex> lock(scan_mutex_);
+      scan = last_scan_;
+    }
+
     mapper_->update_map( // everything must be ENU
-        x_, y_, yaw_, last_scan_.ranges, last_scan_.angle_min,
-        last_scan_.angle_increment);
+        x_, y_, yaw_, scan.ranges, scan.angle_min, scan.angle_increment,
+        scan.range_min, scan.range_max);
 
     occ_msg_ = mapper_->get_grid_message("map", now());
 
@@ -626,7 +708,12 @@ private:
 
     update_map_step();
 
-    save_map();
+    if (save_debug_files_)
+      save_map();
+
+    // Plan only while flying towards a goal (after TAKEOFF + GOTO, or auto_start)
+    if (stage_ != FlightStage::TRACKING || !goal_set_)
+      return;
 
     /* ===== HEAD / TAIL ===== */
 
@@ -645,6 +732,11 @@ private:
     if (!need_replan)
       return;
 
+    // replanning_ must be cleared on EVERY way out (failed corridor, failed optimisation ...), else the drone stays stopped
+    struct ReplanGuard {
+      std::atomic<bool> &flag;
+      ~ReplanGuard() { flag = false; }
+    } replan_guard{replanning_};
     replanning_ = true;
     publish_stop_velocity();
 
@@ -1029,18 +1121,7 @@ private:
     if (!has_odom_)
       return;
 
-    const double KZ = 0.8;
-    const double KVZ = 0.3;
-    const double MAX_VZ = 0.4;
-
-    double desired_z = TAKEOFF_ALTITUDE;
-
-    double z_error = desired_z - vehicle_odom_.position.z;
-    double vz_error = 0.0 - vehicle_odom_.velocity.z;
-
-    double cmd_vz = KZ * z_error + KVZ * vz_error;
-    cmd_vz = std::clamp(cmd_vz, -MAX_VZ, MAX_VZ);
-
+    // zero velocity: the autopilot holds position (and altitude) in GUIDED
     geometry_msgs::msg::TwistStamped twist;
     twist.header.stamp = now();
     twist.twist.linear.x = 0.0;
@@ -1139,6 +1220,13 @@ private:
         ? !global_traj_.empty()
         : (has_traj_ && current_traj_.getPieceNum() > 0);
 
+    if (!has_valid_traj && goal_set_) {
+      // flying to a goal and the planner has not produced a trajectory yet (or is replanning): stay in TRACKING, hold still
+      tracking_state_ = TrackingState::NO_TRAJECTORY;
+      publish_stop_velocity();
+      return;
+    }
+
     if (!has_valid_traj) {
       tracking_state_ = TrackingState::NO_TRAJECTORY;
       log_tracking_state();
@@ -1221,20 +1309,18 @@ private:
         hover_x_ = vehicle_odom_.position.x;
         hover_y_ = vehicle_odom_.position.y;
         hover_z_ = vehicle_odom_.position.z;
+        goal_set_ = false;
         stage_ = FlightStage::HOVER;
         return;
       } else {
+        // the trajectory ended short of its end point: plan a new one from where the drone is, still towards the goal
         RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
-                             "tracking_pp_controller(): holding last "
-                             "trajectory point -> switching to HOVER");
+                             "tracking_pp_controller(): trajectory ended %.2f m short -> replanning", dist);
 
         tracking_state_ = TrackingState::TRAJECTORY_FINISHED;
         log_tracking_state();
-
-        hover_x_ = vehicle_odom_.position.x;
-        hover_y_ = vehicle_odom_.position.y;
-        hover_z_ = vehicle_odom_.position.z;
-        stage_ = FlightStage::HOVER;
+        publish_stop_velocity();
+        std::lock_guard<std::mutex> lock(traj_mutex_);
         has_traj_ = false;
         return;
       }
@@ -1332,10 +1418,15 @@ private:
     //   }
     // }
 
+    process_pending_requests();
+
     switch (stage_) {
     case FlightStage::WAIT_INIT:
       handle_wait_init();
       break;
+
+    case FlightStage::IDLE:
+      break; // nothing is commanded until ARM / TAKEOFF / GOTO arrives
 
     case FlightStage::TAKEOFF:
       handle_takeoff();
@@ -1348,6 +1439,9 @@ private:
     case FlightStage::TRACKING:
       handle_tracking();
       break;
+
+    case FlightStage::LANDING:
+      break; // the autopilot lands in LAND mode
     }
   }
 
@@ -1390,9 +1484,7 @@ private:
   }
 
   void handle_wait_init() {
-    // Wait until MAVROS state + odom are valid, then mirror yaw_body_tracking
-    // logic: SET_MODE -> ARM -> TAKEOFF (GUIDED takeoff to TAKEOFF_ALTITUDE),
-    // then switch to TRACKING.
+    // Wait until MAVROS is connected and odometry arrives.
     if (!current_state_.connected || !has_odom_) {
       RCLCPP_INFO_THROTTLE(
           get_logger(), *get_clock(), 1000,
@@ -1401,56 +1493,221 @@ private:
       return;
     }
 
-    // 1) Ensure GUIDED mode
-    if (current_state_.mode != "GUIDED") {
-      RCLCPP_INFO(get_logger(), "SET_MODE: requesting GUIDED");
-      auto req = std::make_shared<mavros_msgs::srv::SetMode::Request>();
-      req->custom_mode = "GUIDED";
-      mode_client_->async_send_request(req);
+    if (auto_start_) {
+      // old behaviour: GUIDED -> arm -> take off -> fly to goal_x/y/z by itself
+      arm_requested_ = true;
+      takeoff_requested_ = true;
+      goal_set_ = true;
+      stage_ = FlightStage::TAKEOFF;
+      RCLCPP_WARN(get_logger(), "auto_start: arming, taking off, then flying to the goal");
+    } else {
+      stage_ = FlightStage::IDLE;
+      RCLCPP_INFO(get_logger(),
+                  "READY. Commands on %s: ARM | TAKEOFF [alt] | GOTO x y z | "
+                  "LAND | STOP | STATUS",
+                  command_topic_.c_str());
+    }
+  }
+
+  // ---- service helpers (at most one request per second, so a slow MAVROS is not flooded) ----
+  bool service_slot_free() {
+    const rclcpp::Time t = now();
+    if (last_service_call_.nanoseconds() != 0 &&
+        (t - last_service_call_).seconds() < 1.0)
+      return false;
+    last_service_call_ = t;
+    return true;
+  }
+
+  void request_mode(const std::string &mode) {
+    auto req = std::make_shared<mavros_msgs::srv::SetMode::Request>();
+    req->custom_mode = mode;
+    RCLCPP_INFO(get_logger(), "SET_MODE: requesting %s", mode.c_str());
+    mode_client_->async_send_request(
+        req, [this, mode](rclcpp::Client<mavros_msgs::srv::SetMode>::SharedFuture f) {
+          if (!f.get()->mode_sent)
+            RCLCPP_WARN(get_logger(), "SET_MODE %s: not sent", mode.c_str());
+        });
+  }
+
+  // ARM -> TAKEOFF -> LAND are queued flags; one step per call until each is done.
+  void process_pending_requests() {
+    if (land_requested_) {
+      if (current_state_.mode != "LAND" && service_slot_free())
+        request_mode("LAND");
+      else if (current_state_.mode == "LAND")
+        land_requested_ = false;
       return;
     }
 
-    // 2) Ensure armed
-    if (!current_state_.armed) {
-      RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000,
-                           "ARM: sending arm command");
-      auto req = std::make_shared<mavros_msgs::srv::CommandBool::Request>();
-      req->value = true;
-      arm_client_->async_send_request(req);
-      return;
+    if (arm_requested_) {
+      if (!current_state_.connected)
+        return;
+      if (current_state_.mode != "GUIDED") {
+        if (service_slot_free())
+          request_mode("GUIDED");
+        return;
+      }
+      if (!current_state_.armed) {
+        if (service_slot_free()) {
+          auto req = std::make_shared<mavros_msgs::srv::CommandBool::Request>();
+          req->value = true;
+          RCLCPP_INFO(get_logger(), "ARM: sending arm command");
+          arm_client_->async_send_request(
+              req, [this](rclcpp::Client<mavros_msgs::srv::CommandBool>::SharedFuture f) {
+                if (!f.get()->success)
+                  RCLCPP_WARN(get_logger(), "ARM: refused by the autopilot (GPS / EKF not ready? pre-arm checks?)");
+              });
+        }
+        return;
+      }
+      arm_requested_ = false;
+      RCLCPP_INFO(get_logger(), "ARM: armed in GUIDED");
     }
 
-    // 3) Request takeoff once, then let handle_takeoff() watch altitude
-    RCLCPP_INFO(get_logger(), "TAKEOFF: requesting altitude %.2f m",
-                TAKEOFF_ALTITUDE);
-    auto req = std::make_shared<mavros_msgs::srv::CommandTOL::Request>();
-    req->altitude = TAKEOFF_ALTITUDE;
-    takeoff_client_->async_send_request(req);
-
-    stage_ = FlightStage::TAKEOFF;
+    if (takeoff_requested_ && current_state_.armed) {
+      if (current_state_.mode != "GUIDED")
+        return;
+      if (service_slot_free()) {
+        auto req = std::make_shared<mavros_msgs::srv::CommandTOL::Request>();
+        req->altitude = takeoff_altitude_;
+        RCLCPP_INFO(get_logger(), "TAKEOFF: requesting altitude %.2f m",
+                    takeoff_altitude_);
+        takeoff_client_->async_send_request(
+            req, [this](rclcpp::Client<mavros_msgs::srv::CommandTOL>::SharedFuture f) {
+              if (!f.get()->success)
+                RCLCPP_WARN(get_logger(), "TAKEOFF: refused by the autopilot");
+            });
+        takeoff_requested_ = false;
+        stage_ = FlightStage::TAKEOFF;
+      }
+    }
   }
 
   void handle_takeoff() {
+    if (takeoff_requested_ || arm_requested_)
+      return; // still arming / waiting to send the takeoff
     double z = vehicle_odom_.position.z;
-    RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 500,
-                         "TAKEOFF: z=%.2f (target=%.2f)", z, TAKEOFF_ALTITUDE);
+    RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000,
+                         "TAKEOFF: z=%.2f (target=%.2f)", z, takeoff_altitude_);
 
-    if (z >= TAKEOFF_ALTITUDE - 1.0) {
+    if (z >= takeoff_altitude_ - takeoff_tolerance_) {
       hover_x_ = vehicle_odom_.position.x;
       hover_y_ = vehicle_odom_.position.y;
       hover_z_ = vehicle_odom_.position.z;
 
-      RCLCPP_INFO(get_logger(),
-                  "TAKEOFF: reached altitude -> TRACKING (z=%.2f)", z);
-
-      if (sine_mode_ && global_traj_.empty()) {
-        load_sine_trajectory(
-            "/workspace/src/px4_minco_trajectory_planner_ros2_package/debug/"
-            "trajectory_obs.csv");
+      if (goal_set_) {
+        RCLCPP_INFO(get_logger(), "TAKEOFF: reached altitude -> TRACKING (z=%.2f)", z);
+        stage_ = FlightStage::TRACKING;
+      } else {
+        RCLCPP_INFO(get_logger(), "TAKEOFF: reached altitude -> HOVER (z=%.2f). GOTO x y z to fly.", z);
+        stage_ = FlightStage::HOVER;
       }
-
-      stage_ = FlightStage::TRACKING;
     }
+  }
+
+  // ---- commands from swarm_commands.sh (std_msgs/String on <ns>/planner/command) ----
+  void command_cb(const std_msgs::msg::String::SharedPtr msg) {
+    std::istringstream in(msg->data);
+    std::string cmd;
+    in >> cmd;
+    for (auto &c : cmd)
+      c = static_cast<char>(std::toupper(c));
+    RCLCPP_INFO(get_logger(), "COMMAND: %s", msg->data.c_str());
+
+    if (stage_ == FlightStage::WAIT_INIT) {
+      RCLCPP_WARN(get_logger(), "COMMAND ignored: still waiting for MAVROS / odometry");
+      return;
+    }
+
+    if (cmd == "ARM") {
+      land_requested_ = false;
+      arm_requested_ = true;
+    } else if (cmd == "TAKEOFF") {
+      double alt;
+      if (in >> alt) {
+        if (alt < 0.5 || alt > 10.0) {
+          RCLCPP_WARN(get_logger(), "TAKEOFF altitude %.2f outside 0.5 .. 10 m, ignored", alt);
+          return;
+        }
+        takeoff_altitude_ = alt;
+      }
+      land_requested_ = false;
+      arm_requested_ = !current_state_.armed || current_state_.mode != "GUIDED";
+      takeoff_requested_ = true;
+      goal_set_ = false;
+      stage_ = FlightStage::TAKEOFF;
+    } else if (cmd == "GOTO") {
+      double x, y, z;
+      if (!(in >> x >> y >> z)) {
+        RCLCPP_WARN(get_logger(), "GOTO needs three numbers: GOTO x y z");
+        return;
+      }
+      if (!current_state_.armed || vehicle_odom_.position.z < 0.5) {
+        RCLCPP_WARN(get_logger(), "GOTO refused: the drone is not flying (ARM, TAKEOFF first)");
+        return;
+      }
+      goal_x_ = x;
+      goal_y_ = y;
+      goal_z_ = z;
+      goal_set_ = true;
+      {
+        std::lock_guard<std::mutex> lock(traj_mutex_);
+        has_traj_ = false;
+      }
+      tracking_state_ = TrackingState::NO_TRAJECTORY;
+      last_tracking_state_ = TrackingState::NO_ODOM; // log the next state change
+      stage_ = FlightStage::TRACKING;
+      RCLCPP_INFO(get_logger(), "GOTO: goal (%.2f, %.2f, %.2f)", x, y, z);
+    } else if (cmd == "STOP") {
+      goal_set_ = false;
+      {
+        std::lock_guard<std::mutex> lock(traj_mutex_);
+        has_traj_ = false;
+      }
+      hover_x_ = vehicle_odom_.position.x;
+      hover_y_ = vehicle_odom_.position.y;
+      hover_z_ = vehicle_odom_.position.z;
+      if (stage_ == FlightStage::TRACKING || stage_ == FlightStage::HOVER)
+        stage_ = FlightStage::HOVER;
+      publish_stop_velocity();
+    } else if (cmd == "LAND") {
+      goal_set_ = false;
+      arm_requested_ = takeoff_requested_ = false;
+      {
+        std::lock_guard<std::mutex> lock(traj_mutex_);
+        has_traj_ = false;
+      }
+      land_requested_ = true;
+      stage_ = FlightStage::LANDING;
+    } else if (cmd == "STATUS") {
+      publish_status();
+    } else {
+      RCLCPP_WARN(get_logger(), "Unknown command '%s'. Use ARM | TAKEOFF [alt] | GOTO x y z | LAND | STOP | STATUS", cmd.c_str());
+    }
+  }
+
+  void publish_status() {
+    if (!status_pub_)
+      return;
+    static const char *stage_names[] = {"WAIT_INIT", "IDLE",     "TAKEOFF",
+                                        "HOVER",     "TRACKING", "LANDING"};
+    static const char *track_names[] = {"NO_ODOM", "NO_TRAJECTORY", "TRACKING",
+                                        "TRAJECTORY_FINISHED", "GOAL_REACHED"};
+    char buf[512];
+    std::snprintf(
+        buf, sizeof(buf),
+        "stage=%s tracking=%s connected=%d armed=%d mode=%s pos=(%.2f,%.2f,%.2f) "
+        "goal=%s(%.2f,%.2f,%.2f) replans=%d has_traj=%d",
+        stage_names[static_cast<int>(stage_)],
+        track_names[static_cast<int>(tracking_state_)], current_state_.connected,
+        current_state_.armed, current_state_.mode.c_str(),
+        vehicle_odom_.position.x, vehicle_odom_.position.y,
+        vehicle_odom_.position.z, goal_set_ ? "set" : "none", goal_x_, goal_y_,
+        goal_z_, replan_id_, has_traj_ ? 1 : 0);
+    std_msgs::msg::String m;
+    m.data = buf;
+    status_pub_->publish(m);
   }
 
   void handle_tracking() {
@@ -1491,8 +1748,9 @@ private:
     publish_stop_velocity();
   }
   void save_executed_path() {
-    std::ofstream f("/workspace/src/px4_minco_trajectory_planner_ros2_package/"
-                    "scripts/executed_path.csv");
+    if (!save_debug_files_)
+      return;
+    std::ofstream f(output_dir_ + "/executed_path.csv");
 
     f << "x,y,z\n";
 
@@ -1503,8 +1761,7 @@ private:
     f.close();
   }
   void save_map() {
-    std::ofstream f("/workspace/src/px4_minco_trajectory_planner_ros2_package/"
-                    "scripts/map.csv");
+    std::ofstream f(output_dir_ + "/map.csv");
 
     for (int y = 0; y < grid_h_; y++) {
       for (int x = 0; x < grid_w_; x++) {
@@ -1517,8 +1774,9 @@ private:
     f.close();
   }
   void save_planned_traj() {
-    std::ofstream f("/workspace/src/px4_minco_trajectory_planner_ros2_package/"
-                    "scripts/planned_traj.csv",
+    if (!save_debug_files_)
+      return;
+    std::ofstream f(output_dir_ + "/planned_traj.csv",
                     std::ios::app); // append mode
 
     if (!f.is_open())

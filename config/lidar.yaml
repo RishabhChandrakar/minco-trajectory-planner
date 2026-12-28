@@ -1,0 +1,9 @@
+# The real LiDAR (LD Robot STL-27L on the drone's Raspberry Pi). Find the port with:  python3 docker/scripts/find_lidar.py
+model: STL27L              # STL27L | STL26 | STL06P | LD19 | LD06
+port: /dev/ttyUSB0         # USB-serial adapter: /dev/ttyUSB0.   Wired to GPIO pins: /dev/ttyAMA1 .. AMA4 (ttyAMA0 is the flight controller)
+baudrate: 921600           # STL-27L 921600, LD19 / LD06 / STL06P 230400
+frame_id: base_laser
+scan_direction_ccw: true   # the planner expects counter-clockwise angles, 0 = the drone's nose
+angle_crop: false          # mask a sector (e.g. the drone's own frame): angle_crop_min .. angle_crop_max [deg]
+angle_crop_min: 135.0
+angle_crop_max: 225.0

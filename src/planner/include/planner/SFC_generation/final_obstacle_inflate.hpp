@@ -38,47 +38,28 @@ public:
         );
         int radiusSq = radiusCells * radiusCells;
 
+        // Obstacle-driven: stamp a disk of radiusCells around every obstacle cell. Same result as testing every free cell
+        // against its whole neighbourhood, but the work is proportional to the number of obstacle cells (the old loop was
+        // ~290 operations for every one of the 1,000,000 cells of the map, on every planning step).
         std::vector<uint8_t> safeMap(grid_width * grid_height, 0);
 
-        // ---- 1) Copy original obstacles ----
-        for (int y = 0; y < grid_height; ++y) {
-            for (int x = 0; x < grid_width; ++x) {
-                int idx = y * grid_width + x;
-                if (map_flat[idx] == 1) {
-                    safeMap[idx] = 1;
-                }
-            }
+        // half-width of the disk for each row offset
+        std::vector<int> halfWidth(radiusCells + 1);
+        for (int dy = 0; dy <= radiusCells; ++dy) {
+            halfWidth[dy] = static_cast<int>(std::floor(std::sqrt(static_cast<double>(radiusSq - dy * dy))));
         }
 
-        // ---- 2) Inflate obstacles ----
         for (int y = 0; y < grid_height; ++y) {
             for (int x = 0; x < grid_width; ++x) {
-                int idx = y * grid_width + x;
-                if (safeMap[idx] == 1) continue;
-
-                int startY = std::max(0, y - radiusCells);
-                int endY   = std::min(grid_height - 1, y + radiusCells);
-                int startX = std::max(0, x - radiusCells);
-                int endX   = std::min(grid_width - 1, x + radiusCells);
-
-                bool tooClose = false;
-
-                for (int yy = startY; yy <= endY && !tooClose; ++yy) {
-                    for (int xx = startX; xx <= endX; ++xx) {
-                        int obs_idx = yy * grid_width + xx;
-                        if (map_flat[obs_idx] == 1) {
-                            int dx = yy - y;
-                            int dy = xx - x;
-                            if (dx * dx + dy * dy <= radiusSq) {
-                                tooClose = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if (tooClose) {
-                    safeMap[idx] = 1;
+                if (map_flat[y * grid_width + x] != 1) continue;
+                for (int dy = -radiusCells; dy <= radiusCells; ++dy) {
+                    const int yy = y + dy;
+                    if (yy < 0 || yy >= grid_height) continue;
+                    const int hw = halfWidth[std::abs(dy)];
+                    const int x0 = std::max(0, x - hw);
+                    const int x1 = std::min(grid_width - 1, x + hw);
+                    uint8_t* row = &safeMap[yy * grid_width];
+                    for (int xx = x0; xx <= x1; ++xx) row[xx] = 1;
                 }
             }
         }

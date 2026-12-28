@@ -1,0 +1,22 @@
+# Parameters of the planner node (integrated_mapping_sfc_gcopter). Edits apply on restart of ./swarm_controller.sh (no rebuild).
+integrated_mapping_sfc_gcopter:
+  ros__parameters:
+    # ---- flight ----
+    auto_start: false            # false: wait for ARM / TAKEOFF / GOTO commands (./swarm_commands.sh); true: arm, take off, fly to goal_* by itself
+    takeoff_altitude: 1.5        # m, default of the TAKEOFF command
+    takeoff_tolerance: 0.2       # m, the take-off is done at altitude - tolerance
+    goal_x: 12.0                 # m, ENU, origin = where the drone armed. Used by auto_start; GOTO x y z overrides it
+    goal_y: 0.0
+    goal_z: 1.5
+    max_vel: 0.8                 # m/s, speed limit of the velocity command
+    # ---- mapping / planning ----
+    drone_radius_cm: 40.0        # obstacles are inflated by this
+    lookahead_time: 2.0          # s, the trajectory is checked for obstacles this far ahead
+    pipeline_step_duration: 0.2  # s, how often the map is updated and the trajectory checked
+    # ---- interface (empty = <namespace>/scan, <namespace>/planner/command, <namespace>/planner/status) ----
+    scan_topic: ""
+    command_topic: ""
+    status_topic: ""
+    # ---- debug files (map.csv, planned_traj.csv, executed_path.csv, grid_path_log.csv) ----
+    save_debug_files: false
+    output_dir: ""               # default /tmp/minco_planner when save_debug_files is true

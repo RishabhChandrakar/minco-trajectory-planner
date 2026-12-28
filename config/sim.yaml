@@ -1,0 +1,4 @@
+# Simulation settings of ./swarm_up.sh sim
+world: obstacle_field      # sim/worlds/<world>.sdf
+gui: true                  # Gazebo window (needs a desktop). Override: GUI=false ./swarm_up.sh sim
+speedup: 1

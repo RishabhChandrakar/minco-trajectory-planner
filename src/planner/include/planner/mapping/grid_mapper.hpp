@@ -43,7 +43,12 @@ public:
      */
     void update_map(float robot_x, float robot_y, float robot_theta, 
                     const std::vector<float>& ranges, 
-                    float angle_min, float angle_increment) {
+                    float angle_min, float angle_increment,
+                    float range_min = 0.05f, float range_max = 0.0f) {
+
+        // The sensor's own max range (from the LaserScan message) if given, else the constructor value.
+        const float max_range = (range_max > 0.0f && std::isfinite(range_max)) ? std::min(range_max, max_range_) : max_range_;
+
         
         int robot_gx, robot_gy;
         world_to_grid(robot_x, robot_y, robot_gx, robot_gy);
@@ -52,10 +57,18 @@ public:
 
         for (float r : ranges) {
             float range_m;
-            
-            // Logic: Handle INF by capping at max_range
-            if (std::isinf(r) || std::isnan(r)) {
-                range_m = max_range_;
+            bool hit = true;   // false: nothing was seen along this ray, only the free space is updated
+
+            // inf / NaN / beyond max range = no return: clear the ray up to max range but do NOT mark the end cell occupied
+            // (it used to, which painted a false obstacle at max range for every empty direction).
+            // A range of 0 or below the sensor minimum is an invalid point (LD Robot lidars send 0): skip the ray.
+            if (std::isnan(r) || r <= 0.0f || (std::isfinite(r) && r < range_min)) {
+                current_angle += angle_increment;
+                continue;
+            }
+            if (!std::isfinite(r) || r >= max_range) {
+                range_m = max_range;
+                hit = false;
             } else {
                 range_m = r;
             }
@@ -86,8 +99,8 @@ public:
                 int idx = y0 * width_cells_ + x0;
 
                 if (is_last_point) {
-                    // Update Occupied
-                    if (is_in_grid_bounds(x0, y0)) {
+                    // Update Occupied (only if the ray really returned)
+                    if (hit && is_in_grid_bounds(x0, y0)) {
                         log_odds_grid_[idx] += LOG_ODDS_OCC;
                         clamp_value(idx);
                     }

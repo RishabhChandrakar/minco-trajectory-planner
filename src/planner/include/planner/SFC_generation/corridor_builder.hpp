@@ -101,7 +101,8 @@ public:
             return false;
         }
 
-        logPathToFile(path_grid, "grid_path_log.csv"); 
+        if (!path_log_file_.empty())
+            logPathToFile(path_grid, path_log_file_);
 
         
 
@@ -111,6 +112,9 @@ public:
         return true;
     }
 
+
+    // Debug: write the A* grid path to this file on every plan (empty = never, the default)
+    void setPathLogFile(const std::string& file) { path_log_file_ = file; }
 
     void logPathToFile(const std::vector<Vec2i>& path, const std::string& filename) {
 
@@ -335,6 +339,7 @@ private:
     double droneRadiusCm_;
 
     std::vector<uint8_t> map_inflated_;
+    std::string path_log_file_;
 
     polyhedronGenerator poly_obj_;
     HStarPlanner planner_;

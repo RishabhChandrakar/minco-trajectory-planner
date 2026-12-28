@@ -32,41 +32,47 @@ Please kindly star :star: this project if it helps you. We take great efforts to
 
 * [Quick Start](#1-Quick-Start)
 * [Algorithms and Papers](#2-Algorithms-and-Papers)       <!-- * [Run Simulations](#4-run-simulations) -->
-* [Use in Your Application](#3-use-in-your-application)
+* [Repository Structure](#3-repository-structure)
+* [Use in Your Application](#4-use-in-your-application)
+* [Parameters](#5-Parameters)
 <!-- * [Known issues](#known-issues) -->
 
 
 ## 1. Quick Start
 
-This project has been tested on Ubuntu 22.04(ROS Humble) .
-
-Firstly, you should install the following required libraries:
-
-Eigen3
-Ompl
-Octopmap
+Tested on Ubuntu 22.04 (ROS 2 Humble). Everything runs in Docker (ROS 2, MAVROS, Gazebo Harmonic, ArduPilot SITL); only Docker and tmux are needed on the PC.
 
 ```
-  sudo apt-get update && sudo apt-get install -y \
-  libeigen3-dev \
-  ros-humble-octomap-ros \
-  ros-humble-ompl
-```
-
-Then simply clone and compile our package (using ssh here):
-
-```
+sudo apt-get install tmux
 git clone git@github.com:RishabhChandrakar/minco-trajectory-planner.git
 cd minco-trajectory-planner
-colcon build
+make docker && make build        # the image (several GB, once), then the planner and the LiDAR driver
 ```
 
-You may check the detailed [instruction](#3-setup-and-config) to setup the project. 
+**Simulation** (a drone with a 2D LiDAR in an obstacle field, ArduPilot SITL, MAVROS):
 
-After compilation you can start a simulation (run in a new terminals): 
 ```
-source install/setup.bash && ros2 launch planner planner_simulation.launch
+./swarm_up.sh sim 1              # Gazebo + SITL + LiDAR bridge + MAVROS, then checks the topics are flowing
+./swarm_controller.sh            # the planner (top pane) and its live status (bottom pane)
+./swarm_commands.sh              # one pane per command: ARM  TAKEOFF  GOTO  STOP  LAND  STATUS
+./swarm_up.sh stop               # stop everything
 ```
+In the `TAKEOFF` pane press Enter (1.5 m), wait until the status says `HOVER`, then in the `GOTO` pane type `16 0 1.5`.
+From a script: `./swarm_commands.sh send "GOTO 16 0 1.5"`.
+
+**Real drone** (Matek H743 flight controller + Raspberry Pi 5 + STL-27L LiDAR). Log in to the drone's Pi with `ssh` and run there, in the repository:
+
+```
+make docker_real && make build   # once, on the Pi (arm64 image, no Gazebo)
+python3 docker/scripts/find_lidar.py   # which serial port is the LiDAR? put it in config/lidar.yaml
+./swarm_up.sh real 1             # Zenoh router + MAVROS (flight controller) + LiDAR driver, checks the topics
+./swarm_controller.sh
+./swarm_commands.sh
+```
+
+Without Docker, using the ROS 2 / Gazebo / ArduPilot installed on the computer: add `RUNTIME=native` to every command
+(`make build RUNTIME=native`, `RUNTIME=native ./swarm_up.sh sim 1`, ...; `ARDUPILOT` and `ARDUPILOT_GAZEBO` default to `~/ardupilot` and `~/ardupilot_gazebo`).
+Plain DDS instead of Zenoh: `RMW=rmw_fastrtps_cpp`.
 
 <!-- You will find the random map and the drone in ```Rviz```. You can select goals for the drone to reach using the ```2D Nav Goal``` tool. A sample simulation is showed [here](#demo1). -->
 
@@ -104,6 +110,9 @@ All planning algorithms along with other key modules, such as mapping, sfc gener
 
 <p align="center">
   <img src="media_files/sfc_1_zoomed.png" width = "800" height = "600"/> 
+  <!-- <img src="files/icra20_1.gif" width = "320" height = "180"/> -->
+</p>
+<p align="center">
   <img src="media_files/long_sfc_1.png" width = "400" height = "225"/>
   <img src="media_files/long_sfc_2.png" width = "400" height = "225"/>
   <!-- <img src="files/icra20_1.gif" width = "320" height = "180"/> -->
@@ -135,12 +144,64 @@ as well as on hardware with an F450 quadrotor running on a Raspberry Pi 4.
 
 <p align="center">
   <!-- <img src="media_files/minco_trajectory_planner_hardware_1-ezgif.com-video-to-gif-converter.gif" width = "800" height = "225"/> -->
-  <img src="media_files/WhatsApp Video 2026-05-18 at 03.47.21(1).gif" width = "400" height = "400"/>
+  <img src="media_files/WhatsApp Video 2026-05-18 at 03.47.21(1).gif" width = "800" height = "600"/>
   <!-- <img src="media_files/obstacle_avoidance_simulation_1.gif" width = "400" height = "225"/> -->
   <!-- <img src="files/icra20_1.gif" width = "320" height = "180"/> -->
 </p>
 
-## 3. Use in Your Application
+
+## 3. Repository Structure
+
+```
+minco-trajectory-planner/
+├── swarm_up.sh  swarm_controller.sh  swarm_commands.sh   launchers (they run docker/scripts/*)
+├── Makefile                      make help: docker, docker_real, build, dev, lidar_port, doctor, stop
+├── Dockerfile                    stages: base, real (Raspberry Pi), sim (Gazebo + SITL)
+├── docker/
+│   ├── Makefile  entrypoint.sh   how every step is run (docker or native)
+│   └── scripts/                  swarm_up / swarm_controller / swarm_commands, gate.py (topic checks),
+│                                 send_command.py, find_lidar.py (which serial port is the LiDAR)
+├── config/
+│   ├── drones.yaml               drone id -> flight controller address (sim and real)
+│   ├── lidar.yaml                LiDAR model, serial port, baud rate (real)
+│   ├── sim.yaml                  world, Gazebo window on/off
+│   └── planner/mapping_tracking_params.yaml   planner parameters
+├── sim/
+│   ├── worlds/obstacle_field.sdf the test world (pillars and walls)
+│   ├── scripts/make_models.py    builds the simulated drone (ardupilot_gazebo Iris + 2D LiDAR)
+│   └── ardupilot/minco.parm      extra SITL parameters
+├── drivers/ldlidar/              LD Robot LiDAR driver (STL-27L), from LDROBOT, MIT
+├── src/planner/                  the planner node
+│   ├── launch/                   mapping_tracking.launch.py, lidar.launch.py
+│   ├── include/planner/
+│   │   ├── mapping/              occupancy grid from the LiDAR scan
+│   │   ├── SFC_generation/       A*, obstacle inflation, safe-flight-corridor polytopes
+│   │   ├── minco_planner/        MINCO / GCOPTER trajectory optimisation
+│   │   └── Utils/
+│   ├── src/integrated_drone_mapping_node_with_drone_tracking.cpp
+│   └── scripts/                  plotting
+├── media_files/
+└── logs/                         output of runs (not committed)
+```
+
+### How it fits together
+`swarm_up.sh` starts, in this order, one tmux pane each (a step starts when the topics of the previous one flow):
+
+| Step | Simulation (`sim`) | Real drone (`real`, on the Pi) |
+|---|---|---|
+| Zenoh router | yes | yes |
+| Gazebo + ArduPilot SITL | yes | - |
+| LiDAR | `ros_gz_bridge`: Gazebo lidar -> `/uav1/scan` | `ldlidar` driver on the serial port -> `/uav1/scan` |
+| MAVROS | to SITL, `tcp://127.0.0.1:5760` | to the flight controller, `serial:///dev/ttyAMA0:115200` |
+| Checks | `/uav1/state` connected, `local_position/pose`, `local_position/velocity_local`, `/uav1/scan` | same |
+
+The planner reads those topics and publishes velocity setpoints on `/uav1/setpoint_velocity/cmd_vel` (ENU, world frame; MAVROS converts to NED).
+It listens on `/uav1/planner/command` (`ARM`, `TAKEOFF [alt]`, `GOTO x y z`, `STOP`, `LAND`, `STATUS`) and reports on `/uav1/planner/status`.
+
+**ROS middleware.** Zenoh (`rmw_zenoh_cpp`) is the default, because DDS multicast discovery chokes on a Wi-Fi mesh; set `RMW=rmw_fastrtps_cpp` for DDS.
+The same setting is used in simulation and on the drone. For one drone all nodes run on one computer; Zenoh matters when several drones are linked (not yet supported: single drone for now).
+
+## 4. Use in Your Application
 
 <!-- If you have successfully run the simulation and want to use __minco-trajectory-planner__ in your project,
 please explore the files kino_replan.launch or topo_replan.launch.
@@ -154,17 +215,23 @@ Finally, for setup problem, like compilation error caused by different versions 
 
 -->
 
-## 4. Parameters
+## 5. Parameters
 
-The ROS implementation exposes several parameters:
+Planner parameters are in `config/planner/mapping_tracking_params.yaml`; edit and restart `./swarm_controller.sh` (no rebuild).
 
 |Parameter|Definition|Default|
 |---|---|---|
-|`GRID_W/GRID_H`|It defines the width/height of the world map being made for the trajectory planning .|50.0 m|
-|`RES`|Resolution of the map.|0.05 m|
-|`TAKEOFF_ALTITUDE`|It defines the altitude at which the drone will fly.|1.5 m|
-|`drone_radius_cm_`|Drone's Radius in centimeters, required to inflate the actual map .|35 cm|
-|`lookahead_time_`| It is the amount of time in seconds , for which planner will look after that much seconds.|2 sec|
-|`max_vel_`|It is the maximum velocity drone can fly .|0.5 m/s|
-|`pipeline_step_duration_`|It is the main timer that determines how often the main loop checks the safety of the current trajectory and generates a new trajectory if required.|0.2 s|
+|`auto_start`|`false`: wait for commands. `true`: arm, take off and fly to `goal_*` by itself.|false|
+|`takeoff_altitude`|Altitude of the `TAKEOFF` command.|1.5 m|
+|`takeoff_tolerance`|The take-off counts as done at altitude minus this.|0.2 m|
+|`goal_x/goal_y/goal_z`|Goal used by `auto_start` (`GOTO x y z` overrides it). ENU, origin where the drone armed.|12, 0, 1.5 m|
+|`max_vel`|Speed limit of the velocity command.|0.8 m/s|
+|`drone_radius_cm`|Drone radius; obstacles are inflated by it.|40 cm|
+|`lookahead_time`|The trajectory is checked for obstacles this far ahead; a replan starts when one appears.|2 s|
+|`pipeline_step_duration`|How often the map is updated and the trajectory checked.|0.2 s|
+|`scan_topic`, `command_topic`, `status_topic`|Topics; empty = `<namespace>/scan`, `<namespace>/planner/command`, `<namespace>/planner/status`.|empty|
+|`save_debug_files`, `output_dir`|Write `map.csv`, `planned_traj.csv`, `executed_path.csv`, `grid_path_log.csv` to `output_dir`.|false, `/tmp/minco_planner`|
 
+Compiled in (`src/planner/src/integrated_drone_mapping_node_with_drone_tracking.cpp`): `GRID_W/GRID_H` = 50 m (map size), `RES` = 0.05 m (map resolution).
+
+LiDAR (`config/lidar.yaml`): `model`, `port`, `baudrate`, `scan_direction_ccw`, `angle_crop*`. Drone address (`config/drones.yaml`): `fcu_url` for `sim` and `real`.
